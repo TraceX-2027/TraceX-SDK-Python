@@ -14,12 +14,19 @@ from tracex.breadcrumbs import (
     DEFAULT_MAX_BREADCRUMBS,
     get_request_breadcrumbs,
 )
+from tracex.buffer import SQLiteBuffer
+from tracex.dispatcher import (
+    BackgroundDispatcher,
+    DEFAULT_EDGE_ENDPOINT,
+    TransportCallable,
+    _UNSET,
+)
 from tracex.environment import collect_environment
 from tracex.hooks import GlobalHookManager
 from tracex.scrubber import PIIScrubber
 from tracex.stacktrace import normalize_exception
 
-DEFAULT_ENDPOINT = "https://tracex-edge-ingest.kareemadel10110.workers.dev/api/v1/crashes"
+DEFAULT_ENDPOINT = DEFAULT_EDGE_ENDPOINT
 MAX_CAPTURED_EVENTS = 100
 
 
@@ -28,10 +35,15 @@ class Client:
         self,
         project_key: str,
         endpoint: str = DEFAULT_ENDPOINT,
+        origin_endpoint: Any = _UNSET,
         environment: str = "production",
         app_version: str = "1.0.0",
         max_breadcrumbs: int = DEFAULT_MAX_BREADCRUMBS,
         install_hooks: bool = True,
+        enable_background_dispatch: bool = True,
+        enable_gzip: bool = True,
+        sqlite_path: Optional[str] = None,
+        transport: Optional[TransportCallable] = None,
     ) -> None:
         if not project_key or not project_key.strip():
             raise ValueError("project_key must be a non-empty string")
@@ -39,16 +51,45 @@ class Client:
             raise ValueError("max_breadcrumbs must be non-negative")
 
         self.project_key = project_key.strip()
-        self.endpoint = endpoint or DEFAULT_ENDPOINT
+        self.endpoint = endpoint.strip() if endpoint and endpoint.strip() else DEFAULT_ENDPOINT
         self.environment = environment or "production"
         self.app_version = app_version or "1.0.0"
         self.max_breadcrumbs = max_breadcrumbs
+        self.enable_gzip = enable_gzip
         self._install_hooks = install_hooks
+        self._enable_background_dispatch = enable_background_dispatch
         self._lock = threading.RLock()
         self._captured_events: Deque[Dict[str, Any]] = deque(maxlen=MAX_CAPTURED_EVENTS)
         self._breadcrumbs = BreadcrumbBuffer(maxlen=max_breadcrumbs)
         self._scrubber = PIIScrubber()
         self._hook_manager = GlobalHookManager(self._capture_raw)
+
+        self._sqlite_buffer: Optional[SQLiteBuffer] = None
+        self._dispatcher: Optional[BackgroundDispatcher] = None
+        if enable_background_dispatch:
+            self._sqlite_buffer = SQLiteBuffer(
+                db_path=sqlite_path,
+                project_key=self.project_key,
+            )
+            self._dispatcher = BackgroundDispatcher(
+                project_key=self.project_key,
+                endpoint=self.endpoint,
+                origin_endpoint=origin_endpoint,
+                sqlite_buffer=self._sqlite_buffer,
+                enable_gzip=enable_gzip,
+                transport=transport,
+                auto_start=True,
+            )
+            self.origin_endpoint: Optional[str] = self._dispatcher.origin_endpoint
+        else:
+            if origin_endpoint is _UNSET:
+                self.origin_endpoint = None
+            elif origin_endpoint is None or (
+                isinstance(origin_endpoint, str) and not origin_endpoint.strip()
+            ):
+                self.origin_endpoint = None
+            else:
+                self.origin_endpoint = str(origin_endpoint).strip()
 
         if install_hooks:
             self._hook_manager.install()
@@ -62,6 +103,14 @@ class Client:
     def breadcrumbs(self) -> BreadcrumbBuffer:
         req_buf = get_request_breadcrumbs()
         return req_buf if req_buf is not None else self._breadcrumbs
+
+    @property
+    def dispatcher(self) -> Optional[BackgroundDispatcher]:
+        return self._dispatcher
+
+    @property
+    def offline_buffer(self) -> Optional[SQLiteBuffer]:
+        return self._sqlite_buffer
 
     def add_breadcrumb(
         self,
@@ -167,10 +216,22 @@ class Client:
         payload = self.build_crash_payload(exc_type, exc_value, exc_tb, extra_context=extra_context)
         with self._lock:
             self._captured_events.append(payload)
+        if self._dispatcher is not None:
+            self._dispatcher.enqueue(payload)
         return payload
+
+    def flush(self, timeout: float = 2.0) -> None:
+        if self._dispatcher is not None:
+            self._dispatcher.flush(timeout=timeout)
 
     def close(self) -> None:
         self._hook_manager.uninstall()
+        if self._dispatcher is not None:
+            self._dispatcher.close(timeout=2.0)
+        if self._sqlite_buffer is not None:
+            worker = self._dispatcher._worker if self._dispatcher is not None else None
+            if worker is None or not worker.is_alive():
+                self._sqlite_buffer.close()
 
 
 class Hub:
@@ -231,6 +292,12 @@ class Hub:
         if active is None:
             return None
         return active.capture_exception(exception, extra_context=extra_context)
+
+    def flush(self, timeout: float = 2.0) -> None:
+        with self._lock:
+            active = self._client
+        if active is not None:
+            active.flush(timeout=timeout)
 
     def attach_asyncio_loop(self, loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
         with self._lock:

@@ -137,7 +137,6 @@ class TraceXASGIMiddleware:
         finally:
             if req_token is not None:
                 reset_request_breadcrumbs(req_token)
-                TraceXMiddleware = TraceXASGIMiddleware
 
 
 TraceXMiddleware = TraceXASGIMiddleware

@@ -120,41 +120,46 @@ class SQLiteBuffer:
         with self._lock:
             if self._closed:
                 return []
-            try:
-                rows = self._conn.execute(
-                    """
-                    SELECT id, payload_json, created_at
-                    FROM offline_crashes
-                    ORDER BY id ASC
-                    LIMIT ?
-                    """,
-                    (limit,),
-                ).fetchall()
-            except sqlite3.Error:
-                return []
-
-            records: List[StoredCrashRecord] = []
-            corrupt_ids: List[int] = []
-            for row in rows:
-                row_id = int(row["id"])
+            while True:
                 try:
-                    parsed = json.loads(str(row["payload_json"]))
-                    if isinstance(parsed, dict):
-                        records.append(
-                            StoredCrashRecord(
-                                id=row_id,
-                                payload=parsed,
-                                created_at=str(row["created_at"]),
-                            )
-                        )
-                    else:
-                        corrupt_ids.append(row_id)
-                except (ValueError, TypeError):
-                    corrupt_ids.append(row_id)
+                    rows = self._conn.execute(
+                        """
+                        SELECT id, payload_json, created_at
+                        FROM offline_crashes
+                        ORDER BY id ASC
+                        LIMIT ?
+                        """,
+                        (limit,),
+                    ).fetchall()
+                except sqlite3.Error:
+                    return []
 
-            if corrupt_ids:
-                self.delete_ids(corrupt_ids)
-            return records
+                if not rows:
+                    return []
+
+                records: List[StoredCrashRecord] = []
+                corrupt_ids: List[int] = []
+                for row in rows:
+                    row_id = int(row["id"])
+                    try:
+                        parsed = json.loads(str(row["payload_json"]))
+                        if isinstance(parsed, dict):
+                            records.append(
+                                StoredCrashRecord(
+                                    id=row_id,
+                                    payload=parsed,
+                                    created_at=str(row["created_at"]),
+                                )
+                            )
+                        else:
+                            corrupt_ids.append(row_id)
+                    except (ValueError, TypeError):
+                        corrupt_ids.append(row_id)
+
+                if corrupt_ids and self.delete_ids(corrupt_ids) <= 0:
+                    return records
+                if records or not corrupt_ids:
+                    return records
 
     def delete_ids(self, record_ids: List[int]) -> int:
         if not record_ids:

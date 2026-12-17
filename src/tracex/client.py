@@ -232,6 +232,8 @@ class Client:
             worker = self._dispatcher._worker if self._dispatcher is not None else None
             if worker is None or not worker.is_alive():
                 self._sqlite_buffer.close()
+            elif self._dispatcher is not None:
+                self._dispatcher.adopt_buffer_ownership()
 
 
 class Hub:
